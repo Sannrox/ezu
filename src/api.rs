@@ -779,8 +779,9 @@ impl Api {
     /// names the follower and where it resumes, every later one
     /// acknowledges what it applied ([`DurableEngine::acknowledge`]), and
     /// heartbeats carry this leader's epoch, so the follower acknowledges
-    /// at it. Every batch says whether the follower is this leader's sync
-    /// standby, which alone is shipped what it did not acknowledge yet.
+    /// at it. Only this leader's sync standby is shipped what it did not
+    /// acknowledge yet, and every batch says whether the follower is that
+    /// standby and caught up ([`DurableEngine::caught_up`]).
     /// Acknowledgements are read until the follower closes its side.
     pub async fn sync(
         &self,
@@ -884,7 +885,8 @@ impl Api {
     /// sync stream (`sync_standby` set, to whether the follower is this
     /// leader's standby), a heartbeat carries this leader's epoch. Only the
     /// standby is shipped past what it acknowledged. With the standby's
-    /// `session`, the stream ends (`ABORTED`) once a newer one replaced it.
+    /// `session`, batches name it once it caught up, and the stream ends
+    /// (`ABORTED`) once a newer one replaced it.
     async fn ship(
         &self,
         request: proto::FollowRequest,
@@ -940,6 +942,13 @@ impl Api {
         let mut shipped = shipped?;
         let (sender, receiver) = tokio::sync::mpsc::channel(4);
         let stamping = self.engine.clone();
+        // Its resume point was just checked against this log, so the standby
+        // holds it as if acknowledged: one that caught up before keeps its
+        // name across a reconnect.
+        let resumed = request.after_lsn;
+        let named = move |engine: &DurableEngine| {
+            session.is_some_and(|session| engine.caught_up(session, resumed))
+        };
         tokio::spawn(async move {
             loop {
                 if session.is_some_and(|session| !stamping.session_current(session)) {
@@ -962,7 +971,7 @@ impl Api {
                                 epoch,
                                 records: Vec::new(),
                                 leader_lsn: shipped.leader_lsn,
-                                sync_standby: sync_standby.unwrap_or(false),
+                                sync_standby: named(&stamping),
                                 lineage: shipped.lineage.iter().map(to_epoch_start).collect(),
                                 stamp: stamping.stamp(),
                             };
@@ -977,7 +986,7 @@ impl Api {
                         epoch: shipped.epoch,
                         records: std::mem::take(&mut shipped.records),
                         leader_lsn: shipped.leader_lsn,
-                        sync_standby: sync_standby.unwrap_or(false),
+                        sync_standby: named(&stamping),
                         lineage: shipped.lineage.iter().map(to_epoch_start).collect(),
                         stamp: shipped.stamp,
                     };

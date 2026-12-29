@@ -35,7 +35,7 @@ BASE = {
     "RateLo": "1", "RateHi": "2", "Lease": "2", "Wait": "4",
     "InitSync": '"S"', "InitLog": "0", "OldStandby": "FALSE",
     "Unforced": '{"S"}', "Forced": "{}", "ForcedGone": "{}",
-    "MayDrop": "{}", "Rejoin": "{}", "MayGo": "{}", "CaughtUp": "FALSE",
+    "MayDrop": "{}", "Rejoin": "{}", "MayGo": "{}", "Replace": "{}",
     "Weak": "{}",
 }
 # Clocks up to 25% apart against a margin of 25%.
@@ -81,18 +81,17 @@ CASES = {
     "force-standby": replication(Unforced="{}", Forced='{"S"}'),
     "force-follower": replication(
         invariants=SAFE[2:], Unforced="{}", ForcedGone='{"F"}', MayGo='{"A", "S"}', **THREE),
+    "standby-behind": replication(InitLog="2", MaxLsn="3", MaxRestarts="2"),
+    "standby-replaced": replication(InitLog="1", MaxRestarts="2", Replace='{"S"}'),
     "rejoin": replication(**REJOIN),
     "three-rejoin": replication(Rejoin='{"A"}', **THREE),
     "wal": fence(),
     # As shipped, and violated.
     "late-acknowledgement": replication("NoLateAcknowledgement", ["NoLateAcknowledgement"]),
-    "standby-behind": replication("NoLostWrite", InitLog="2"),
     "standby-dropped": replication("OneServer", MayDrop='{"A"}'),
     "force-alive": replication("OneServer", Unforced="{}", Forced='{"F"}', **THREE),
     "force-old-standby": replication(
         "OneServer", OldStandby="TRUE", Unforced="{}", Forced='{"S"}', MaxLsn="1"),
-    # The candidate fix.
-    "standby-behind-fixed": replication(InitLog="2", MaxLsn="3", CaughtUp="TRUE", MaxRestarts="2"),
     # Each safeguard off.
     "no-await-standby": weak("NoLostWrite", "await-standby"),
     "no-stamp": weak("OneServer", "stamp"),
@@ -105,6 +104,8 @@ CASES = {
         "OneServer", "stamped-first", OldStandby="TRUE", MaxLsn="1", MaxRestarts="2"),
     "no-session": weak("OneServer", "session", OldStandby="TRUE", MaxLsn="1", MaxRestarts="2"),
     "no-standby-only": weak("OneServer", "standby-only", Unforced='{"F"}', **THREE),
+    "no-caught-up": weak("NoLostWrite", "caught-up", InitLog="2"),
+    "no-caught-up-since-open": weak("NoLostWrite", "caught-up-since-open", Replace='{"S"}'),
     "no-ship-acknowledged": replication(
         "FollowersBehindStandby", [*SAFE, "FollowersBehindStandby"],
         Weak='{"ship-acknowledged"}', **THREE),
