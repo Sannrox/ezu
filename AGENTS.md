@@ -290,8 +290,8 @@ state.
 Feature: a new observable operator or integration outcome.
 
 - Read `VISION.md` with `README.md` when scoping or shaping work.
-- There is no `docs/decisions/` tree. If a durable boundary, trust model, or
-  public contract needs an ADR, propose adding that tree in the same change.
+- ADRs live in `docs/decisions/`. If a durable boundary, trust model, or public
+  contract needs an ADR, add it there in the same change.
   Durable docs are `README.md`, `VISION.md`, `RELEASING.md`, and
   `docs/benchmarks.md`.
 - Affected areas for Issues: api, auth, index, query, fence, durable, keys,
