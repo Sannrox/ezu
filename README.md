@@ -302,7 +302,10 @@ leader's node; promoting it (see Promotion) is the failover.
   heartbeat announcing an epoch that starts past what such a follower holds
   is taken only once its records reach that start.
 - Each batch on the sync stream tells the follower whether it is the
-  leader's sync standby; it keeps that in `FOLLOWER` for a promotion.
+  leader's sync standby and caught up; it keeps that in `FOLLOWER` for a
+  promotion. It is caught up once it holds everything the leader's log held
+  when the leader started and everything acknowledged since: a standby that
+  is new, replaced or behind a restarted leader is not named before.
 - Fencing across nodes needs no clock. An old leader cannot acknowledge a
   write without its standby, and the standby follows one leader at one
   epoch: a heartbeat carries the leader's epoch, which the standby takes;
@@ -338,8 +341,12 @@ leader's node; promoting it (see Promotion) is the failover.
 into a leader in place. Promotion is manual: nothing promotes on its own.
 
 - It needs `EZU_NODE_ID`, which the lineage records. Without `force`, only
-  the leader's sync standby is promoted (`FAILED_PRECONDITION` otherwise):
-  it holds every acknowledged write.
+  the leader's sync standby is promoted, and only once it caught up
+  (`FAILED_PRECONDITION` otherwise): it holds every acknowledged write. The
+  leader tells it so with its next message, up to about a second after it
+  caught up. A standby whose leader died in between is refused although it is
+  complete. A leader of an earlier release names a standby that is still
+  catching up; upgrade the leader before relying on this.
 - `force` is the operator's assertion that the old leader and its standby
   are gone. Ezu cannot check it. Writes the standby acknowledged that the
   forced follower lacks are lost. A forced promotion while the old leader

@@ -4,13 +4,16 @@
 //! refused as the new leader's follower; a forced promotion elsewhere is
 //! refused by lineage even when its last record is the same; a crash
 //! mid-promotion is completed by a leader open and refused by a follower
-//! open; other followers are shipped only what the standby acknowledged.
+//! open; other followers are shipped only what the standby acknowledged. A
+//! standby still catching up is not named, so not promoted without force.
 
 use ezu::api::proto::ezu_client::EzuClient;
 use ezu::api::proto::replication_client::ReplicationClient;
+use ezu::api::proto::sync_request::Message;
 use ezu::api::proto::{self};
 use ezu::api::{Api, serve};
 use ezu::auth::{Authenticator, StaticToken};
+use ezu::durable::Shipped;
 use ezu::fence::{Fence, Shape};
 use ezu::{
     DurabilityConfig, DurableEngine, DurableError, Entity, EpochStart, Geometry, Identity,
@@ -701,6 +704,20 @@ fn a_standby_process_without_a_stamped_acknowledgement_is_not_promoted_without_f
 }
 
 #[test]
+fn a_refused_promotion_says_when_force_is_appropriate() {
+    let unnamed = follower(&scratch("unnamed"));
+    let unstamped = restarted_standby(&scratch("unstamped"));
+    for (standby, cause) in [(unnamed, "caught up"), (unstamped, "lease stamp")] {
+        let refused = standby.promote_follower(STANDBY, false, Duration::ZERO);
+        assert!(
+            matches!(&refused, Err(DurableError::NotPromotable(why)) if why.contains(cause)
+                && why.ends_with("force it only once the leader and its standby are gone")),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
 fn after_a_stamped_acknowledgement_unstamped_ones_are_refused_and_the_lease_follows_the_stamp() {
     let lease = Duration::from_millis(300);
     let leader = DurableEngine::open_sync(
@@ -843,4 +860,208 @@ async fn a_follower_promoted_elsewhere_is_refused_without_a_last_record() {
     })
     .await;
     assert_eq!(fresh.lineage(), a.lineage());
+}
+
+/// A leader waiting for the standby, on the log in `dir`.
+fn sync_leader(dir: &Path) -> Arc<DurableEngine> {
+    let standby = sync(Duration::from_secs(30), Duration::from_secs(30));
+    Arc::new(DurableEngine::open_sync(config(dir), quotas(), None, 0, standby).unwrap())
+}
+
+/// Log `count` writes in `dir` as a leader without a standby, which
+/// acknowledges each at once.
+fn write_alone(dir: &Path, count: u64) {
+    let alone = DurableEngine::open(config(dir), quotas(), None, 0).unwrap();
+    for i in 0..count {
+        alone.upsert(&ns(), vehicle(i, 1.0), 0).unwrap();
+    }
+}
+
+/// The standby's sync stream taken one batch at a time, to stop anywhere in
+/// a catch-up; otherwise as `ezu::follow::standby`.
+struct Stream {
+    acks: tokio::sync::mpsc::Sender<proto::SyncRequest>,
+    batches: tonic::Streaming<proto::FollowBatch>,
+}
+
+impl Stream {
+    async fn open(url: &str, standby: &DurableEngine) -> Self {
+        let after_lsn = standby.last_lsn().unwrap();
+        let last = standby.fingerprint(after_lsn).unwrap();
+        let start = proto::SyncStart {
+            node_id: STANDBY.into(),
+            follow: Some(proto::FollowRequest {
+                after_lsn,
+                last: last.map(|last| proto::RecordFingerprint {
+                    crc32: last.crc32,
+                    epoch: last.epoch,
+                }),
+                lineage: Vec::new(),
+            }),
+        };
+        let (acks, outbound) = tokio::sync::mpsc::channel(4);
+        let message = Some(Message::Start(start));
+        acks.send(proto::SyncRequest { message }).await.unwrap();
+        let outbound = tokio_stream::wrappers::ReceiverStream::new(outbound);
+        let mut client = ReplicationClient::connect(url.to_string()).await.unwrap();
+        let batches = client.sync(bearer(outbound, REPLICATION)).await.unwrap();
+        Self {
+            acks,
+            batches: batches.into_inner(),
+        }
+    }
+
+    /// Apply the first `take` records of the next batch and acknowledge
+    /// them, with the batch's stamp when `stamped`. Returns whether the
+    /// batch named the standby.
+    async fn step(&mut self, standby: &DurableEngine, take: usize, stamped: bool) -> bool {
+        let mut batch = self.batches.message().await.unwrap().unwrap();
+        batch.records.truncate(take);
+        let shipped = Shipped {
+            epoch: batch.epoch,
+            records: batch.records,
+            leader_lsn: batch.leader_lsn,
+            lineage: Vec::new(),
+            stamp: batch.stamp,
+        };
+        let lsn = standby.apply_shipped(shipped, 0).unwrap();
+        standby.designate(batch.sync_standby).unwrap();
+        assert!(standby.may_acknowledge(stamped));
+        let ack = proto::SyncAck {
+            lsn,
+            epoch: standby.epoch().unwrap(),
+            stamp: if stamped { batch.stamp } else { 0 },
+        };
+        let message = Some(Message::Ack(ack));
+        self.acks
+            .send(proto::SyncRequest { message })
+            .await
+            .unwrap();
+        batch.sync_standby
+    }
+}
+
+/// A promotion without force is refused as the leader does not name this
+/// standby (yet).
+fn refused_unnamed(standby: &DurableEngine) {
+    let promoted = standby.promote_follower(STANDBY, false, Duration::ZERO);
+    assert!(
+        matches!(&promoted, Err(DurableError::NotPromotable(why)) if why.contains("caught up")),
+        "{promoted:?} holding {} records",
+        standby.last_lsn().unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_behind_the_leaders_log_is_promoted_without_force_only_once_it_caught_up() {
+    // The leader acknowledged three writes before it had this standby.
+    let leader_dir = scratch("alone");
+    write_alone(&leader_dir, 3);
+    let leader = sync_leader(&leader_dir);
+    let (url, stop) = start(leader.clone(), "leader", Duration::ZERO).await;
+    let dir = scratch("catching-up");
+    let standby = follower(&dir);
+    let mut stream = Stream::open(&url, &standby).await;
+    stream.step(&standby, 1, true).await;
+    refused_unnamed(&standby);
+
+    // Both restart, the standby still behind and named, as a leader of an
+    // earlier release left it: the first batch takes the name back.
+    drop((stream, standby));
+    let _ = stop.send(());
+    released(leader).await;
+    let leader = sync_leader(&leader_dir);
+    let (url, _stop) = start(leader.clone(), "leader", Duration::ZERO).await;
+    std::fs::write(dir.join("FOLLOWER"), "standby\n").unwrap();
+    let standby = Arc::new(follower(&dir));
+    let mut stream = Stream::open(&url, &standby).await;
+    stream.step(&standby, 1, true).await;
+    refused_unnamed(&standby);
+    drop(stream);
+
+    // It reconnects, catches up and is named.
+    tokio::spawn(ezu::follow::standby(
+        standby.clone(),
+        endpoint(&url),
+        REPLICATION.into(),
+        STANDBY.into(),
+        |_| {},
+    ));
+    eventually("the designation", || designated(&dir)).await;
+    assert_eq!(standby.last_lsn().unwrap(), 3);
+    let promoting = standby.clone();
+    let promoted = tokio::task::spawn_blocking(move || {
+        promoting.promote_follower(STANDBY, false, Duration::ZERO)
+    });
+    assert_eq!(promoted.await.unwrap().unwrap(), 1);
+    assert_eq!(standby.last_lsn().unwrap(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_standby_is_named_only_once_it_holds_what_the_lost_one_acknowledged() {
+    let leader = sync_leader(&scratch("replacing"));
+    let (url, _stop) = start(leader.clone(), "leader", Duration::ZERO).await;
+    let lost = Arc::new(follower(&scratch("lost")));
+    let following = tokio::spawn(ezu::follow::standby(
+        lost.clone(),
+        endpoint(&url),
+        REPLICATION.into(),
+        STANDBY.into(),
+        |_| {},
+    ));
+    eventually("the lease", || leader.healthy()).await;
+    let writing = leader.clone();
+    tokio::task::spawn_blocking(move || {
+        for i in 0..3 {
+            writing.upsert(&ns(), vehicle(i, 1.0), 0).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    following.abort();
+    let _ = following.await;
+
+    // The same node id on an empty disk, the leader running on.
+    let standby = follower(&scratch("replacement"));
+    let mut stream = Stream::open(&url, &standby).await;
+    stream.step(&standby, 1, true).await;
+    refused_unnamed(&standby);
+    let mut stream = Stream::open(&url, &standby).await;
+    assert!(!stream.step(&standby, usize::MAX, true).await);
+    assert_eq!(standby.last_lsn().unwrap(), 3);
+    assert!(stream.step(&standby, usize::MAX, true).await);
+    assert_eq!(
+        standby
+            .promote_follower(STANDBY, false, Duration::ZERO)
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caught_up_standby_keeps_its_name_when_it_reconnects_or_its_leader_restarts() {
+    let leader_dir = scratch("keeping");
+    write_alone(&leader_dir, 2);
+    let leader = sync_leader(&leader_dir);
+    let (url, stop) = start(leader.clone(), "leader", Duration::ZERO).await;
+    let standby = follower(&scratch("kept"));
+    // One from before stamps catches up the same, but is not promotable.
+    let mut stream = Stream::open(&url, &standby).await;
+    assert!(!stream.step(&standby, usize::MAX, false).await);
+    assert!(stream.step(&standby, usize::MAX, false).await);
+    assert!(matches!(
+        standby.promote_follower(STANDBY, false, Duration::ZERO),
+        Err(DurableError::NotPromotable(why)) if why.contains("stamp")
+    ));
+
+    // It resumes holding everything, so no batch takes its name back.
+    drop(stream);
+    let mut stream = Stream::open(&url, &standby).await;
+    assert!(stream.step(&standby, usize::MAX, true).await);
+    drop(stream);
+    let _ = stop.send(());
+    released(leader).await;
+    let (url, _stop) = start(sync_leader(&leader_dir), "leader", Duration::ZERO).await;
+    let mut stream = Stream::open(&url, &standby).await;
+    assert!(stream.step(&standby, usize::MAX, true).await);
 }

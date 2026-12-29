@@ -357,7 +357,8 @@ message FollowBatch {
   // The leader's last LSN this follower may be shipped when the batch was
   // read.
   uint64 leader_lsn = 3;
-  // On a Sync stream: whether the follower is the leader's sync standby.
+  // On a Sync stream: whether the follower is the leader's sync standby and
+  // holds every write the leader may have acknowledged.
   bool sync_standby = 4;
   // The leader's lineage, which a follower takes with the leader's epochs.
   repeated EpochStart lineage = 5;

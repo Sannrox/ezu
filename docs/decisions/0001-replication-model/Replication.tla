@@ -31,7 +31,7 @@ CONSTANTS
     MayDrop,      \* leaders that may restart without EZU_SYNC_STANDBY
     Rejoin,       \* leaders that may restart as followers
     MayGo,        \* nodes that may be lost for good
-    CaughtUp,     \* a candidate fix, not shipped: see Ship
+    Replace,      \* followers whose disk may be lost and replaced by an empty one
     Weak          \* safeguards switched off
 
 Nodes == {"A", "S", "F"}
@@ -53,7 +53,8 @@ VARIABLES
     acked,    \* node -> Acked.lsn
     lease,    \* node -> age of Acked.at; Lease is lapsed or never held
     seen,     \* node -> a stamped acknowledgement was counted (Acked.stamp > 0)
-    opened,   \* node -> last LSN when it opened (for CaughtUp)
+    opened,   \* node -> last LSN when it opened (SyncState.opened)
+    caught,   \* node -> its standby's current stream caught up (caught_up)
     admitted, \* node -> a write passed check_lease and is not logged yet
     waiting,  \* node -> LSNs whose clients wait for the standby
     \* Follower process.
@@ -73,7 +74,7 @@ VARIABLES
     restarts,
     clients   \* [lsn, r] of every write acknowledged to a client
 
-leaderVars == <<sync, acked, lease, seen, opened, admitted, waiting>>
+leaderVars == <<sync, acked, lease, seen, opened, caught, admitted, waiting>>
 followerVars == <<target, live, echo, owes, contact, stamped, promoting,
                   named, stopped>>
 diskVars == <<log, epoch, lineage>>
@@ -101,7 +102,8 @@ Init ==
     /\ acked = [n \in Nodes |-> 0]
     /\ lease = [n \in Nodes |-> Lease]
     /\ seen = [n \in Nodes |-> FALSE]
-    /\ opened = [n \in Nodes |-> IF n = "A" /\ CaughtUp THEN InitLog ELSE 0]
+    /\ opened = [n \in Nodes |-> IF n = "A" THEN InitLog ELSE 0]
+    /\ caught = [n \in Nodes |-> FALSE]
     /\ admitted = [n \in Nodes |-> FALSE]
     /\ waiting = [n \in Nodes |-> {}]
     /\ target = [n \in Nodes |-> IF n = "A" THEN None ELSE "A"]
@@ -139,8 +141,8 @@ Tick ==
                        ELSE <<[batch[n][1] EXCEPT !.stamp =
                                  Aged(@, rate[target[n]], Lease)]>>]
         /\ acks' = {[a EXCEPT !.stamp = Aged(@, rate[a.to], Lease)] : a \in acks}
-        /\ UNCHANGED <<diskVars, role, old, sync, acked, seen, opened, admitted,
-                       waiting, target, live, owes, stamped, promoting, named,
+        /\ UNCHANGED <<diskVars, role, old, sync, acked, seen, opened, caught,
+                       admitted, waiting, target, live, owes, stamped, promoting, named,
                        stopped, restarts, clients>>
 
 -----------------------------------------------------------------------------
@@ -150,7 +152,7 @@ Tick ==
 Admit(n) ==
     /\ Serves(n) /\ ~admitted[n] /\ Len(log[n]) < MaxLsn
     /\ admitted' = [admitted EXCEPT ![n] = TRUE]
-    /\ UNCHANGED <<diskVars, role, old, sync, acked, lease, seen, opened,
+    /\ UNCHANGED <<diskVars, role, old, sync, acked, lease, seen, opened, caught,
                    waiting, followerVars, batch, acks, restarts, clients>>
 
 \* write_locked: append and sync. Without a standby that acknowledges it.
@@ -166,7 +168,7 @@ Write(n) ==
              ELSE /\ waiting' = [waiting EXCEPT ![n] = @ \cup {lsn}]
                   /\ UNCHANGED clients
         /\ UNCHANGED <<epoch, lineage, role, old, sync, acked, lease, seen,
-                       opened, followerVars, batch, acks, restarts>>
+                       opened, caught, followerVars, batch, acks, restarts>>
 
 \* await_standby returns: it looks at the acknowledged LSN, not the lease.
 \* A timeout is a wait that never returns.
@@ -177,7 +179,7 @@ Release(n) ==
         /\ waiting' = [waiting EXCEPT ![n] = @ \ {lsn}]
         /\ clients' = clients \cup {[lsn |-> lsn, r |-> log[n][lsn]]}
         /\ UNCHANGED <<diskVars, role, old, sync, acked, lease, seen, opened,
-                       admitted, followerVars, batch, acks, restarts>>
+                       caught, admitted, followerVars, batch, acks, restarts>>
 
 -----------------------------------------------------------------------------
 (* Shipping: Api::sync, Api::ship, DurableEngine::{shipping, ship}. *)
@@ -196,6 +198,13 @@ SameHistory(l, f) ==
                  /\ \A i \in (Len(theirs) + 1)..Len(ours) : ours[i].s >= after
            /\ after > 0 /\ On("last-record") => log[f][after].e = log[l][after].e
 
+\* caught_up: whether a follower proven to hold lsn on its current stream holds
+\* everything l's log held at open and everything acknowledged to l since. The
+\* code keeps the LSN; once true, it stays so for the stream's life.
+HoldsAll(l, lsn) ==
+    /\ lsn >= opened[l]
+    /\ lsn >= acked[l] \/ ~On("caught-up-since-open")
+
 \* A new sync stream supersedes the node's older ones before it is checked:
 \* what still arrives on them is not counted, so it is dropped here.
 Connect(f) ==
@@ -208,7 +217,13 @@ Connect(f) ==
         /\ IF SameHistory(l, f)
              THEN live' = [live EXCEPT ![f] = TRUE] /\ UNCHANGED stopped
              ELSE stopped' = [stopped EXCEPT ![f] = TRUE] /\ UNCHANGED live
-        /\ UNCHANGED <<diskVars, role, old, leaderVars, target, echo, owes,
+        \* The resume point counts as held: it was just checked.
+        /\ caught' = IF sync[l] = f
+                       THEN [caught EXCEPT ![l] = SameHistory(l, f)
+                                                   /\ HoldsAll(l, Len(log[f]))]
+                       ELSE caught
+        /\ UNCHANGED <<diskVars, role, old, sync, acked, lease, seen, opened,
+                       admitted, waiting, target, echo, owes,
                        contact, stamped, promoting, named, batch, restarts,
                        clients>>
 
@@ -229,9 +244,8 @@ Through(l, f) ==
       THEN Len(log[l]) ELSE Min(acked[l], Len(log[l]))
 
 \* One record at a time, and a heartbeat only once all of them are sent. (One
-\* that crosses a new write is a heartbeat sent before it.) With the candidate
-\* fix CaughtUp a standby is named only once it holds what the leader's log
-\* held at open.
+\* that crosses a new write is a heartbeat sent before it.) A standby is named
+\* only once its stream caught up.
 Ship(f) ==
     LET l == target[f]
         next == Len(log[f]) + 1
@@ -240,7 +254,7 @@ Ship(f) ==
                 <<[e |-> e, rec |-> rec, lineage |-> lineage[l],
                    stamp |-> IF sync[l] = None THEN NoStamp ELSE 0,
                    names |-> /\ sync[l] = f
-                             /\ CaughtUp => acked[l] >= opened[l]]>>]
+                             /\ caught[l] \/ ~On("caught-up")]>>]
     IN  /\ live[f] /\ batch[f] = <<>> /\ ~owes[f]
         /\ \/ next <= Through(l, f) /\ send(log[l][next].e, <<log[l][next]>>)
            \/ next > Through(l, f) /\ send(epoch[l], <<>>)
@@ -313,12 +327,13 @@ Count(a) ==
         /\ acks' = acks \ {a}
         /\ IF counts
              THEN /\ acked' = [acked EXCEPT ![l] = Max(@, a.lsn)]
+                  /\ caught' = [caught EXCEPT ![l] = @ \/ HoldsAll(l, a.lsn)]
                   /\ lease' = [lease EXCEPT ![l] =
                                  IF fromReceipt THEN 0
                                  ELSE IF seen[l] THEN Min(@, a.stamp)
                                  ELSE a.stamp]
                   /\ seen' = [seen EXCEPT ![l] = @ \/ a.stamp # NoStamp]
-             ELSE UNCHANGED <<acked, lease, seen>>
+             ELSE UNCHANGED <<acked, caught, lease, seen>>
         /\ UNCHANGED <<diskVars, role, old, sync, opened, admitted, waiting,
                        followerVars, batch, restarts, clients>>
 
@@ -360,14 +375,14 @@ FinishPromotion(f) ==
         /\ epoch' = [epoch EXCEPT ![f] = @ + 1]
         /\ lineage' = [lineage EXCEPT ![f] = Append(@, start)]
         /\ sync' = [sync EXCEPT ![f] = None]
-        /\ opened' = [opened EXCEPT ![f] = IF CaughtUp THEN Len(log[f]) ELSE 0]
+        /\ opened' = [opened EXCEPT ![f] = Len(log[f])]
         /\ contact' = [contact EXCEPT ![f] = Wait]
         /\ named' = [named EXCEPT ![f] = FALSE]
         /\ target' = [target EXCEPT ![f] = None]
         /\ batch' = [batch EXCEPT ![f] = <<>>]
         /\ NoFollower(f)
-        /\ UNCHANGED <<log, old, acked, lease, seen, admitted, waiting, acks,
-                       restarts, clients>>
+        /\ UNCHANGED <<log, old, acked, lease, seen, caught, admitted, waiting,
+                       acks, restarts, clients>>
 
 -----------------------------------------------------------------------------
 (* Crashes and restarts. A down node is one that takes no step, so the crash *)
@@ -379,6 +394,7 @@ EndLeader(n) ==
     /\ acks' = {a \in acks : a.to # n}
     /\ acked' = [acked EXCEPT ![n] = 0]
     /\ seen' = [seen EXCEPT ![n] = FALSE]
+    /\ caught' = [caught EXCEPT ![n] = FALSE]
     /\ admitted' = [admitted EXCEPT ![n] = FALSE]
     /\ waiting' = [waiting EXCEPT ![n] = {}]
 
@@ -397,7 +413,7 @@ RestartLeader(n) ==
           sync' = [sync EXCEPT ![n] = s]
     /\ EndLeader(n)
     /\ lease' = [lease EXCEPT ![n] = IF On("restart-lapsed") THEN Lease ELSE 0]
-    /\ opened' = [opened EXCEPT ![n] = IF CaughtUp THEN Len(log[n]) ELSE 0]
+    /\ opened' = [opened EXCEPT ![n] = Len(log[n])]
     /\ EndStreams(Following(n))
     /\ UNCHANGED <<diskVars, role, old, target, contact, stamped, promoting,
                    named, stopped, clients>>
@@ -430,6 +446,19 @@ RestartFollower(n) ==
     /\ NoFollower(n)
     /\ UNCHANGED <<diskVars, role, leaderVars, named, acks, clients>>
 
+\* A follower whose disk was lost comes back empty under its node id.
+ReplaceFollower(n) ==
+    /\ role[n] = "follower" /\ n \in Replace /\ restarts < MaxRestarts
+    /\ restarts' = restarts + 1
+    /\ log' = [log EXCEPT ![n] = <<>>]
+    /\ epoch' = [epoch EXCEPT ![n] = 0]
+    /\ lineage' = [lineage EXCEPT ![n] = <<>>]
+    /\ named' = [named EXCEPT ![n] = FALSE]
+    /\ contact' = [contact EXCEPT ![n] = IF n \in Promotable THEN 0 ELSE Wait]
+    /\ batch' = [batch EXCEPT ![n] = <<>>]
+    /\ NoFollower(n)
+    /\ UNCHANGED <<role, old, leaderVars, target, acks, clients>>
+
 Lose(n) ==
     /\ n \in MayGo /\ role[n] # "gone"
     /\ role' = [role EXCEPT ![n] = "gone"]
@@ -448,7 +477,7 @@ Next ==
         \/ Connect(n) \/ Disconnect(n) \/ Ship(n) \/ Apply(n) \/ Acknowledge(n)
         \/ BeginPromotion(n) \/ FinishPromotion(n)
         \/ RestartLeader(n) \/ RestartAsFollower(n) \/ RestartFollower(n)
-        \/ Lose(n)
+        \/ ReplaceFollower(n) \/ Lose(n)
     \/ \E a \in acks : Count(a)
 
 Spec == Init /\ [][Next]_vars

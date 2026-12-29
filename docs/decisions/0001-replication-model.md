@@ -2,7 +2,8 @@
 
 - Status: Accepted (2026-12-29)
 - Issue: [#95](https://github.com/Sannrox/ezu/issues/95)
-- Models the source at `d5693d5`
+- Models the source at `d5693d5`, with the fix of
+  [#97](https://github.com/Sannrox/ezu/issues/97)
 
 ## Decision
 
@@ -12,7 +13,8 @@ the lease, acknowledgements, epochs, lineage or promotion changes the model
 with it, or says why the model still fits.
 
 The protocol stays as it is under this ADR. The model found three states the
-README rules out. Each gets its own bug Issue; none is fixed here.
+README rules out. Each gets its own bug Issue. The first, a standby promoted
+while still catching up, is fixed and now holds; see Naming the standby.
 
 CI cannot tell that the code moved away from the model: it only proves the
 model still says what this page says. That is why the run is tied to the
@@ -29,7 +31,7 @@ Alternatives:
 
 ## Answer
 
-With a standby that has been in sync since the leader's first write, and one
+With a sync standby, new, replaced or in sync from the first write, and one
 operator who promotes it without `force`, no reachable state within the bounds
 loses an acknowledged write, lets two nodes serve at once, or gives a follower
 a history that is not a prefix of its leader's. Message loss, delay and
@@ -42,20 +44,26 @@ Outside those conditions the shipped protocol reaches these states:
 
 | Case | Violated | What happens |
 | --- | --- | --- |
-| `standby-behind` | `NoLostWrite` | The leader acknowledged writes before it had this standby (first rollout, or a replaced standby). The first batch already names the standby, so it is promoted without `force` while it still lacks some of them. |
 | `standby-dropped` | `OneServer` | The leader restarts without `EZU_SYNC_STANDBY`, as the README says to continue alone. The cut-off standby is still named and is promoted without `force`. Both acknowledge writes. |
 | `late-acknowledgement` | `NoLateAcknowledgement` | The standby's acknowledgement is held up past the promotion. The old leader, its lease lapsed, still answers the waiting client with success. The promoted node holds that write, so nothing is lost. |
 | `force-alive` | `OneServer` | A forced follower while the old leader and standby live. Documented. |
 | `force-old-standby` | `OneServer` | A standby upgraded and forced while an unstamped acknowledgement of its earlier process is on its way. The operator's assertion covers it. |
 
-The first three were reproduced against the engine with tests that are not
-committed. The third needs a write to wait longer than the lease: a paused
-process, or `EZU_SYNC_TIMEOUT` above 10.5 seconds.
-
-A candidate fix for the first holds in the model (`standby-behind-fixed`): the
-leader names its standby only once it acknowledged everything the leader's log
-held when it opened. That needs no wire change. The second has no fix on the
+The first two were reproduced against the engine with tests that are not
+committed. The second needs a write to wait longer than the lease: a paused
+process, or `EZU_SYNC_TIMEOUT` above 10.5 seconds. The first has no fix on the
 standby alone, as it cannot hear that it was dropped.
+
+### Naming the standby
+
+The leader names its standby, which allows its promotion without `force`, only
+once the standby's current stream holds everything the leader's log held when
+it opened (`standby-behind`) and everything acknowledged since
+(`standby-replaced`: an empty disk under the same node id, the leader running
+on). What the stream resumed after counts as held, as the leader checked it
+against its log, so a reconnect does not take the name from a standby that has
+everything. The leader decides this, so one of an earlier release still names
+a standby that is behind.
 
 ## Invariants
 
@@ -78,13 +86,15 @@ standby alone, as it cannot hear that it was dropped.
 
 | Case | Nodes | Log | Acknowledgements in flight | Restarts | States |
 | --- | --- | --- | --- | --- | --- |
-| `pair` | leader, standby | 3 | 2 | 2 | 415,752 |
-| `pair-fine-clocks` | leader, standby | 1 | 1 | 1 | 419,478 |
-| `pair-old-standby` | leader, standby | 1 | 2 | 2 | 25,936 |
-| `rejoin` | leader, standby | 2 | 1 | 2 | 53,069 |
-| `three` | with a plain follower | 2 | 1 | 1 | 231,906 |
-| `three-rejoin` | with a plain follower | 2 | 1 | 1 | 232,980 |
-| `force-follower` | with a plain follower | 2 | 1 | 1 | 157,423 |
+| `pair` | leader, standby | 3 | 2 | 2 | 514,950 |
+| `pair-fine-clocks` | leader, standby | 1 | 1 | 1 | 457,019 |
+| `pair-old-standby` | leader, standby | 1 | 2 | 2 | 28,075 |
+| `standby-behind` | leader, standby | 3 | 2 | 2 | 61,215 |
+| `standby-replaced` | leader, standby | 2 | 2 | 2 | 41,413 |
+| `rejoin` | leader, standby | 2 | 1 | 2 | 65,968 |
+| `three` | with a plain follower | 2 | 1 | 1 | 283,003 |
+| `three-rejoin` | with a plain follower | 2 | 1 | 1 | 284,077 |
+| `force-follower` | with a plain follower | 2 | 1 | 1 | 198,592 |
 
 Every case has at most one promotion a node, to epoch 1. Runs are not bounded
 in time: the model keeps ages, not clocks, capped where the code stops caring.
@@ -104,7 +114,7 @@ three-node cases are about history and run without drift.
   machine is suspended breaks the rate bound: the resumed leader would still
   think it holds its lease.
 - Synced data survives a crash, and a node's directory is not copied or
-  restored from a backup.
+  restored from a backup. A lost one is replaced by an empty one.
 - Node ids are unique, and only the operator's actions above are taken.
 - Forcing the plain follower (`force-follower`) happens once the leader and
   the standby are gone for good. The history invariants are not checked there,
@@ -126,6 +136,8 @@ Each was switched off alone. The run passes only if the named invariant breaks.
 | Only a standby that sent a stamp is promoted | `OneServer` |
 | Only the newest sync stream counts | `OneServer` |
 | Only the named standby is promoted | `OneServer` |
+| The standby is named only once it caught up | `NoLostWrite` |
+| Caught up includes what was acknowledged since the leader opened | `NoLostWrite` |
 | Other followers get only what the standby acknowledged | `FollowersBehindStandby` |
 | The lineage check on connect and on each epoch | `FollowerIsPrefix` |
 | `Wal`: the epoch check before an append | `NoStaleAppend` |
@@ -147,8 +159,8 @@ Four break nothing alone, because another safeguard stands behind them:
 Modelled in `Replication.tla`: the lease check and the gap before the append,
 the wait for the standby, shipping one record or a heartbeat at a time, epoch
 and lineage adoption, acknowledgements and their stamps, sync sessions, the
-standby's name in `FOLLOWER`, promotion with and without `force`, restarts, and
-an old leader coming back as a follower. Modelled in `WalFence.tla`: appends
+standby's name in `FOLLOWER`, promotion with and without `force`, restarts, a
+standby's disk replaced, and an old leader coming back as a follower. Modelled in `WalFence.tla`: appends
 against a directory-local `Wal::promote`, with crashes between their steps.
 
 Read in code and left out:
