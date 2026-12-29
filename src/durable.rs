@@ -361,7 +361,7 @@ struct Following {
     /// It stopped for a reason other than its leader's log (durability was
     /// lost), so it cannot be promoted in place.
     lost: AtomicBool,
-    /// Its leader said it is the sync standby; kept in `FOLLOWER`.
+    /// Its leader named it the sync standby, caught up; kept in `FOLLOWER`.
     designated: AtomicBool,
     contact: Mutex<Contact>,
     /// Promoted in place: a leader from then on.
@@ -424,6 +424,9 @@ struct SyncState {
     standby: SyncStandby,
     /// The leader's epoch, fixed while it is open: a raise fences it.
     epoch: u64,
+    /// The log's last LSN when this engine opened: any write through it may
+    /// have been acknowledged without this standby.
+    opened: u64,
     acked: Mutex<Acked>,
     /// Signalled when the acknowledged LSN grows, for blocking waits.
     advanced: Condvar,
@@ -466,6 +469,9 @@ struct Acked {
     refused_unstamped: u64,
     /// The standby's current sync stream ([`DurableEngine::sync_session`]).
     session: u64,
+    /// The highest LSN acknowledged since that stream opened: unlike `lsn`,
+    /// never what a lost disk held under the same node id.
+    held: u64,
 }
 
 /// Where a leader's sync standby stands, read for health and metrics.
@@ -540,7 +546,7 @@ const FOLLOWER_TEXT: &str = "A follower's data directory; a leader refuses to op
 /// exists.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Marker {
-    /// The leader said this node is its sync standby.
+    /// The leader named this node its sync standby, caught up.
     standby: bool,
     /// A promotion began: it starts this epoch.
     promoting: Option<EpochStart>,
@@ -934,6 +940,7 @@ impl DurableEngine {
             sync: standby.map(|standby| SyncState {
                 standby,
                 epoch,
+                opened: durable_lsn,
                 acked: Mutex::new(Acked::default()),
                 advanced: Condvar::new(),
                 acked_lsn: tokio::sync::watch::Sender::new(0),
@@ -992,7 +999,23 @@ impl DurableEngine {
             .filter(|_| self.is_sync_standby(node_id))?;
         let mut acked = sync.acked.lock().ok()?;
         acked.session += 1;
+        acked.held = 0;
         Some(acked.session)
+    }
+
+    /// Whether the standby on the sync stream `session`, resumed after
+    /// `resumed`, holds every write this leader or one before it on this log
+    /// acknowledged: all the log held when this engine opened, and all
+    /// acknowledged to it since, by whichever disk had the standby's node id.
+    /// Only then is it named the standby ([`Self::designate`]). It stays so
+    /// for the stream's life, as a later write is acknowledged only once this
+    /// stream acknowledged it.
+    pub fn caught_up(&self, session: u64, resumed: u64) -> bool {
+        self.sync.as_ref().is_some_and(|sync| {
+            sync.acked.lock().is_ok_and(|acked| {
+                acked.session == session && acked.held.max(resumed) >= sync.opened.max(acked.lsn)
+            })
+        })
     }
 
     /// Whether `session` is still the standby's current sync stream.
@@ -1061,6 +1084,7 @@ impl DurableEngine {
                 }
             }
         }
+        acked.held = acked.held.max(lsn);
         if lsn <= acked.lsn {
             return true;
         }
@@ -2320,7 +2344,8 @@ impl DurableEngine {
         *held = lineage.to_vec();
     }
 
-    /// Record whether this follower's leader says it is its sync standby,
+    /// Record whether this follower's leader names it its sync standby, which
+    /// it does once the follower caught up ([`Self::caught_up`]),
     /// durably in `FOLLOWER`, so a promotion without force knows it. Only a
     /// change is written.
     pub fn designate(&self, standby: bool) -> Result<(), DurableError> {
@@ -2362,7 +2387,8 @@ impl DurableEngine {
 
     /// Promote this follower to a leader in place, as the node `node_id`,
     /// and return its new epoch. Without `force`, only the leader's sync
-    /// standby is promoted: it holds every acknowledged write. Forcing
+    /// standby is promoted, once it caught up and was named
+    /// ([`Self::designate`]): it holds every acknowledged write. Forcing
     /// another follower is for a leader and standby known to be gone; it
     /// loses what the standby had that this follower lacks.
     ///
@@ -2407,8 +2433,8 @@ impl DurableEngine {
         }
         if !force && !following.designated.load(Ordering::Acquire) {
             return Err(DurableError::NotPromotable(
-                "this follower is not its leader's sync standby; force it only once the leader \
-                 and its standby are gone"
+                "this follower is not its leader's sync standby, or has not caught up with it \
+                 yet; force it only once the leader and its standby are gone"
                     .into(),
             ));
         }
@@ -2421,7 +2447,8 @@ impl DurableEngine {
             if !force && !contact.stamped {
                 return Err(DurableError::NotPromotable(
                     "this standby has not acknowledged its leader with a lease stamp since it \
-                     started; wait until it follows a leader of this release, or force it"
+                     started; wait until it follows a leader of this release; force it only once \
+                     the leader and its standby are gone"
                         .into(),
                 ));
             }

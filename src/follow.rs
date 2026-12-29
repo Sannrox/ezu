@@ -12,10 +12,10 @@
 //! again on each heartbeat. A heartbeat carries the leader's epoch, which
 //! the standby takes; a leader at an older epoch than the standby's is
 //! refused and stops it, so an old leader gets no acknowledgement. Each
-//! batch also says whether it is the leader's sync standby, which it keeps
-//! for a promotion. Following ends, without failing, once a promotion of
-//! the follower begins ([`DurableEngine::promote_follower`]); from then on
-//! it acknowledges nothing.
+//! batch also says whether it is the leader's sync standby and caught up,
+//! which it keeps for a promotion. Following ends, without failing, once a
+//! promotion of the follower begins ([`DurableEngine::promote_follower`]);
+//! from then on it acknowledges nothing.
 //!
 //! The follower sends its lineage with its last record, and takes the
 //! leader's epoch starts with its epochs, so its lineage stays a prefix of
