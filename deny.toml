@@ -24,7 +24,11 @@ confidence-threshold = 0.9
 
 [advisories]
 yanked = "deny"
-ignore = []
+ignore = [
+    # Remove once the Arrow release in use no longer depends on chrono, or a
+    # chrono release resolves the advisory.
+    { id = "RUSTSEC-2026-0543", reason = "informational: chrono is unmaintained, has no fixed release and comes only through Arrow" },
+]
 
 [bans]
 multiple-versions = "allow"
