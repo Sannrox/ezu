@@ -24,6 +24,8 @@ confidence-threshold = 0.9
 
 [advisories]
 yanked = "deny"
+# Transitive crates too; the default covers only direct workspace dependencies.
+unmaintained = "all"
 ignore = [
     # Remove once the Arrow release in use no longer depends on chrono, or a
     # chrono release resolves the advisory.
